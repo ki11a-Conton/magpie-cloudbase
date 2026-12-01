@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.6.0 — 2026-12-02
+
+来自 [@MYCF711](https://github.com/MYCF711) 的 [PR #1](https://github.com/ki11a-Conton/magpie-cloudbase/pull/1)，
+十条问题逐条复核后并入（其中一条不适用，见下）。他在真实环境里发现并复现了这些问题。
+
+### 会吊销密钥的三处
+
+- **`setup/setup.mjs` 重新部署会吊销函数里所有其它钥匙**：`GATEWAY_KEYS` 是整体替换的，
+  写一把等于删掉其余，而本文件恰好写着「要轮换钥匙就重跑这个脚本」。
+  0.4.2 修了插件那一路，命令行这一路漏了。现在先读回再合并，**读失败是硬停**，
+  并新增 `--reset-keys` 作为显式清空开关。
+- **`findGateway` 把「没有函数」和「读不出来」都返回 `null`**，于是 `?.keys ?? []`
+  把「读不到」当成「没有」，瞬时故障就会静默吊销全部钥匙。
+  新增三值 `readGateway`（found / missing / unreadable），部署路径遇到 unreadable 直接拒绝。
+- **`setup/.gitignore` 的路径基准写错了**：该文件相对 `setup/` 生效，
+  所以 `setup/cloudbaserc.json` 实际匹配 `setup/setup/cloudbaserc.json`。
+  真实带明文密钥的文件从来没被忽略，`git check-ignore` 修复前不命中、修复后命中。
+
+### 网关正确性
+
+- **403 有两种意思，之前报成一种**：`AI_MODEL_NOT_SUPPORTED`（模型未开启套餐抵扣，换模型即可）
+  与 `AI_CHANNEL_NOT_ALLOWED`（来源不被允许，整条渠道不可用）。前者现在映射成 404，
+  magpie 只搁置这一个模型，不会把整个 provider 判死。
+- **SDK 会丢掉上游响应体**：实测 3.18.7 在真实 403 时只给 `message: "Request failed with
+  status code 403"`、`code: "403"`、无 body —— 响应体里的 `code` 因此无从分辨。
+  改为用同一份凭证、同一组请求头直打同一 URL（认证路径与 SDK 的
+  `getClientCredential()` + `Bearer` 一致，只多一点：把响应体留下）。
+- **token 账本一直是 0**：`doc().update()` 对不存在的文档返回 `{updated:0}` 且不创建，
+  而 `hitBreaker` 在 `DAILY_LIMIT<=0`（默认）时根本不建文档。改为未命中时 `set()` 补建。
+- **伪流式丢了 `reasoning_content`**：拼 SSE 帧时只搬 `content`，思考模型流式下只剩空内容。
+- **漏了 `hy4-flash`**，成长计划二期文本模型是六个，白名单与插件模型表都只有五个。
+- **`magpie.icon` 改成 `data:image/`**：清单里相对路径不被 magpie 采用
+  （`release.md` 也写明只认 `https://` 或 `data:image/`，或干脆不写）。
+
+### 复核时发现并修的两处
+
+- `X-Client-Timestamp` 写成了秒，SDK 用的是 `new Date().valueOf()`，即**毫秒**。
+- 少了 SDK 在有 region 时会发的 `X-TCB-Region`。
+  上面这段的意义就是「与 SDK 逐字节一致」，两处偏差都补上了。
+
+### 未采纳
+
+- `CLIENT` 常量改成 `0.4.0`：本仓库在 0.5.0 已改成从 `package.json` 读取，不再手写，取本仓库的写法。
+
+### 我的验证（与 PR 的差异）
+
+PR 里两项「没验到」的，本机环境恰好可以验，均通过：
+
+- **token 记账端到端**：`/v1/debug` 的 `breaker.tokens` 从 0 变成 **223**（真实累计值）。
+- **直连是否仍被认作云函数来源**：部署后 `hy3` 返回 **200**（若请求头不对会是
+  `403 AI_CHANNEL_NOT_ALLOWED`）。
+- 另测：`hy4-flash` 真实可用（200）；白名单为 6 个模型；
+  流式帧序为 `role → reasoning_content → content → finish`；
+  `setup.mjs` 部署时 `✓ 2 existing key(s) carried over`，原 2 把全部保留。
+
+> 注意：`hy4-preview` 在本环境返回 **402**（免费额度已耗尽、需开通报后付费），
+> 上游 `code: 401008`。这是额度问题不是 bug，换个模型或开通后付费即可。
+
 ## 0.5.0 — 2026-12-02
 
 改为发布到 npm 作为公开包。
