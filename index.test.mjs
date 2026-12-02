@@ -82,10 +82,21 @@ test('authorize returns a sign-in description quickly, never does the slow work'
   const r = await oneClick.authorize()
   const elapsed = Date.now() - started
 
-  // Already signed in on this machine, so there is nothing to wait for: this
-  // must be near-instant either way.
+  // Whatever route it takes, it must not sit there. 15 s is already far longer
+  // than any of them need; the point is that no branch blocks for a deploy.
   expect(elapsed).toBeLessThan(15_000)
-  expect(r.type).not.toBe('success') // not a credential yet — a description
+  // And it must never hand back a credential from `authorize`.
+  expect(r.type).not.toBe('success')
+
+  if (r.type === 'failed') {
+    // A machine with no CloudBase CLI cannot describe a sign-in at all. That is
+    // the correct answer there, not a callback-shaped one — CI is exactly this
+    // case, and asserting a callback unconditionally failed there.
+    expect(typeof r.error).toBe('string')
+    expect(r.error.length).toBeGreaterThan(0)
+    return
+  }
+
   expect(typeof r.callback).toBe('function') // the waiting goes here
   expect(typeof r.url).toBe('string')
   expect(typeof r.instructions).toBe('string')
