@@ -39,19 +39,25 @@ magpie plugin add github:ki11a-Conton/magpie-cloudbase
 ### First run: claim the quota
 
 An environment does not come with the growth plan's 10 亿 tokens — they are
-claimed once, at 微信公众平台 → 开发计划. Skipping that gives you a working
-gateway whose every call fails on quota, which is a confusing way to find out.
+claimed once, in the WeChat dashboard. Skip it and you get a gateway that works
+while every call fails on quota.
 
-The login list therefore starts with **「首次使用：先领取 10 亿 tokens」**, which
-opens that page for you. It cannot sign you in — claiming hands back no
-credential — so it says what to pick next. The page link is intentionally the
-bare path: the address your own browser shows carries a `token=` that is *your
-session*, and a link copied from it opens as you or bounces to login, so it is
-not shareable.
+There is no button for this, on purpose. The claim page needs *your* dashboard
+session — the `token=` in its address is yours, and without it the path returns
+an empty shell (verified: 2 KB, titled「小程序」, no claim entry). A button could
+either open a login page or sign you in to mean anything, so the guidance lives
+where the problem shows up instead: the first quota failure prints these steps.
 
-After claiming, check it took effect at your own console page — the plugin links
-this one for you, built from your environment id:
+1. 用你的微信小程序账号扫码登录 <https://mp.weixin.qq.com/>
+2. 进入「开发管理」→「云开发」，找到成长计划（开发计划）
+3. 点「领取」，确认 10 亿 tokens 已在你的账号下
+4. 回到这里重试；仍不行就重启 magpie 后再试一次
+
+Once claimed, the plugin links your own console page for the current
+environment, built from its id — that is where the AI service toggle and the
+remaining quota are:
 `https://tcb.cloud.tencent.com/dev?envId=<yours>#/ai?tab=quick-start`
+
 
 What happens on that sign-in:
 

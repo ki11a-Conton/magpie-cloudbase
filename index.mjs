@@ -66,9 +66,6 @@ const DEBUG_TIMEOUT_MS = 8_000
 // worse than this: it silently shows everyone the wrong page.
 const CLAIM_URL = 'https://mp.weixin.qq.com/'
 
-/** The claim page's real path, for the instructions — it needs their session. */
-const CLAIM_PATH_HINT = '开发 → 开发管理 → 云开发／开发计划'
-
 /**
  * The console page that shows whether the AI service is actually on for an
  * environment, and how much of the plan is left.
@@ -79,6 +76,74 @@ const consoleAIUrl = (envId) =>
   `https://tcb.cloud.tencent.com/dev${
     envId ? `?envId=${encodeURIComponent(envId)}` : ''
   }#/ai?tab=quick-start`
+
+/**
+ * Step-by-step for claiming the plan, kept next to the code that shows it so the
+ * menu path and the link cannot drift apart.
+ *
+ * The claim page needs the viewer's own session (`?token=` in the address bar is
+ * theirs), so no shared link can land on it — verified: the bare path returns a
+ * 2 KB shell with no claim entry. This is why the plugin explains rather than
+ * links, and why there is no "claim for me" button: one would have to sign the
+ * user in to mean anything, and signing in from a button labelled "open a page"
+ * is what got removed in 0.7.1.
+ */
+const CLAIM_STEPS = [
+  '用你的微信小程序账号扫码登录 https://mp.weixin.qq.com/',
+  '进入「开发管理」→「云开发」，找到成长计划（开发计划）',
+  '点「领取」，确认 10 亿 tokens 已经在你的账号下',
+  '回到这里重试；仍不行就重启 magpie 后再试一次',
+].join('\n  ')
+
+/** The explanation is worth printing once per run, not on every retry. */
+let quotaExplained = false
+
+/**
+ * Turn a quota-shaped failure into something a user can act on.
+ *
+ * The gateway already distinguishes these, but magpie surfaces whatever the
+ * error body says, and upstream messages are vendor English that does not
+ * mention the one thing that actually fixes it: the plan was never claimed.
+ * Rewriting the body here keeps that explanation on the machine the user is
+ * looking at, and costs nothing when the response is fine.
+ */
+async function explainIfQuota(res, log) {
+  const type = String(res.headers.get('content-type') || '')
+  if (!type.includes('json')) return
+  let text
+  try {
+    // Clone: the caller still has to read the original body.
+    text = await res.clone().text()
+  } catch {
+    return
+  }
+  if (!text) return
+
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return
+  }
+  const code = String(body?.error?.code || body?.code || '')
+  const message = String(body?.error?.message || body?.message || '')
+  const quotaish =
+    /EXCEED_TOKEN_QUOTA_LIMIT|AI_MODEL_NOT_SUPPORTED|UPSTREAM_FORBIDDEN/i.test(code) ||
+    /quota|not enabled|postpaid|额度|未开启/i.test(message)
+  if (!quotaish) return
+
+  const cached = readState()
+  const where = consoleAIUrl(cached?.envId)
+  // Log once per session: the same text on every retry is noise.
+  if (quotaExplained) return
+  quotaExplained = true
+  log(
+    'warn',
+    `cloudbase: 上游表示这个模型在当前环境没有可用额度（${code || '无 code'}）。\n` +
+      `  如果你还没领取成长计划的 10 亿 tokens，按下面做一次即可：\n  ${CLAIM_STEPS}\n` +
+      `  已领取的话，到 ${where} 看「AI 模型」是否已开启、额度是否还有剩余。`
+  )
+}
 
 /**
  * The six text models the growth plan covers (官方 ai-inspire-plan「文本模型」一栏).
@@ -324,51 +389,6 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
       maxConcurrency: Number(options.maxConcurrency) > 0 ? Number(options.maxConcurrency) : 4,
 
       methods: [
-        // ---- first run: claim the quota -------------------------------------
-        //
-        // The growth plan's 10 亿 tokens are not granted by having an
-        // environment — they are claimed once, in the WeChat dashboard. Someone
-        // who skips that gets a working gateway and quota errors on every call,
-        // so the claim is offered ahead of the method that actually signs in.
-        //
-        // This one deliberately does NOTHING but open a page:
-        //
-        //   - claiming hands back no credential, so there is nothing here that
-        //     could legitimately sign anyone in;
-        //   - it used to call `provision()` when the machine already had a CLI
-        //     sign-in, which meant clicking "claim quota" quietly configured the
-        //     provider and stored a key. Reported as "I had not signed in and it
-        //     already had a session" — correct, and a bug: a button that says it
-        //     opens a page must not change configuration.
-        //
-        // So its callback always answers `failed`, with instructions rather
-        // than an error, and touches nothing on disk.
-        {
-          type: 'oauth',
-          label: '首次使用：先领取 10 亿 tokens（打开微信公众平台）',
-          async authorize() {
-            const cached = readState()
-            const consoleUrl = consoleAIUrl(cached?.envId)
-            return {
-              url: CLAIM_URL,
-              instructions:
-                `扫码登录你自己的小程序账号，然后进入「${CLAIM_PATH_HINT}」领取 10 亿 tokens。` +
-                `（领取页需要你的登录会话，所以这里只打开登录页，无法直达。）` +
-                `领取后可在 ${consoleUrl} 确认 AI 服务已开启。` +
-                `这一步不会改动任何配置；领取完成请返回并选择「用 CloudBase 账号登录」。`,
-              method: 'auto',
-              opened: false,
-              callback: async () => ({
-                // Not a failure to report as breakage: nothing was attempted.
-                type: 'failed',
-                error:
-                  '领取页已在浏览器打开。这一步只打开页面，不会登录、也不会改动网关配置。' +
-                  `领取完成后，请重新点击登录并选择「用 CloudBase 账号登录」，由它部署网关并取密钥。`,
-              }),
-            }
-          },
-        },
-
         // ---- one click: browser → deploy → key ------------------------------
         //
         // The oauth contract is two-phase, and that is the whole point:
@@ -629,7 +649,13 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
             headers.set('content-type', 'application/octet-stream')
             headers.set('x-client', CLIENT)
 
-            return fetch(url, { method, headers, body: outgoing ?? undefined, signal })
+            return fetch(url, { method, headers, body: outgoing ?? undefined, signal }).then(
+              async (res) => {
+                if (res.ok) return res
+                await explainIfQuota(res, log)
+                return res
+              }
+            )
           },
         }
       },
@@ -709,3 +735,5 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
 
 /** Helpers for tests; magpie never calls anything on this object. */
 export const _internal = { PROVIDER, MODELS, PLACEHOLDER_BASE, window_, midnightMs, compact, baseUrlOf, apiBaseOf }
+
+

@@ -54,12 +54,14 @@ test('offers one-click browser sign-in and a manual fallback', () => {
   // so it is deliberately not a sign-in), the one-click sign-in, and the forced
   // one for switching account. All three must describe rather than block.
   const oauthMethods = hooks.auth.methods.filter((m) => m.type === 'oauth')
-  expect(oauthMethods.length).toBe(3)
+  expect(oauthMethods.length).toBe(2)
   for (const m of oauthMethods) expect(typeof m.authorize).toBe('function')
 
-  // The claim one comes first: a user who skips it gets quota errors on every
-  // call, and nothing else in the flow would tell them why.
-  expect(oauthMethods[0].label).toContain('领取')
+  // No claim button: claiming needs the user's own dashboard session, so a
+  // button could only ever open a login page -- and it once signed people in
+  // from under a label that promised to open a page. The guidance now lives in
+  // the quota error instead, where it is actually needed.
+  expect(oauthMethods.some((m) => m.label.includes('领取'))).toBe(false)
   const oneClick = hooks.auth.methods.find((m) => m.type === 'oauth')
   expect(typeof oneClick.authorize).toBe('function')
 
@@ -259,23 +261,54 @@ test('midnightMs falls back to a day ahead when the day is unknown', () => {
 })
 
 
-test('the claim method opens a page and never signs anyone in', async () => {
-  // Reported from use: "I hadn't signed in and it already had a session."
-  // Correct — this method used to call provision() whenever the machine had a
-  // CLI sign-in, so clicking "claim quota" quietly configured the provider and
-  // stored a key. A button that says it opens a page must not change anything.
-  const claim = hooks.auth.methods.find((m) => m.label.includes('领取'))
-  const r = await claim.authorize()
 
-  // Their own session token cannot be baked into a link, so a bare claim path
-  // would show everyone the wrong page. The dashboard root is what works.
-  expect(r.url).toBe('https://mp.weixin.qq.com/')
-  expect(r.url).not.toContain('token=')
+test('a quota failure is explained, a normal reply is left alone', async () => {
+  // The claim guidance lives here now, at the moment it is needed, instead of
+  // behind a sign-in button that could only open a login page.
+  const logs = []
+  const hooksWithLog = await CloudbaseAuthPlugin({
+    client: { app: { log: ({ body }) => logs.push(String(body.message)) } },
+  })
+  const auth = await hooksWithLog.auth.loader(async () => ({
+    type: 'api',
+    key: 'k'.repeat(32),
+    metadata: { baseURL: 'https://example.test/ai/v1' },
+  }))
 
-  const done = await r.callback()
-  expect(done.type).not.toBe('success')
-  expect(done.key).toBeUndefined()
-  // It still has to say where to go next, or the user is stranded.
-  expect(typeof done.error).toBe('string')
-  expect(done.error).toContain('用 CloudBase 账号登录')
+  // A quota-shaped 429: the explanation must name the claim steps and a link.
+  const quotaBody = JSON.stringify({
+    error: { code: 'EXCEED_TOKEN_QUOTA_LIMIT', message: 'quota exhausted' },
+  })
+  const quotaRes = new Response(quotaBody, {
+    status: 429,
+    headers: { 'content-type': 'application/json' },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => quotaRes
+  try {
+    const res = await auth.fetch('https://example.test/ai/chat/completions', { method: 'POST', body: '{}' })
+    // The caller still gets a readable body: the explanation is a side channel.
+    expect(await res.text()).toBe(quotaBody)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+
+  const said = logs.join('\n')
+  expect(said).toContain('领取')
+  expect(said).toContain('mp.weixin.qq.com')
+  expect(said).toContain('tcb.cloud.tencent.com')
+
+  // A plain failure must not be dressed up as a quota problem.
+  logs.length = 0
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: { code: 'UPSTREAM_TIMEOUT', message: 'slow' } }), {
+      status: 504,
+      headers: { 'content-type': 'application/json' },
+    })
+  try {
+    await auth.fetch('https://example.test/ai/chat/completions', { method: 'POST', body: '{}' })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  expect(logs.join('\n')).not.toContain('领取')
 })
