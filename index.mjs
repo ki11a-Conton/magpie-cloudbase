@@ -460,16 +460,23 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
           // `authorize` would NOT give it the key (magpie passes only the
           // `prompts` answers there, verified: `authorize({})` receives `{}`),
           // so validation is done in the loader instead, where the key is real.
-          prompts: [
-            {
-              type: 'text',
-              key: 'baseURL',
-              message: '网关地址（含 /ai/v1）',
-              placeholder: PLACEHOLDER_BASE,
-              validate: (v) =>
-                /^https?:\/\/.+/.test(String(v ?? '').trim()) ? true : '需要一个 http(s) 地址',
-            },
-          ],
+          // The gateway URL is per user, so it is asked once — and only when it
+          // is not already configured. `setup.mjs` writes it into the options
+          // before signing in, so on that path this asks for nothing but the
+          // key; asking for a URL that is already set would just be in the way
+          // of any scripted sign-in.
+          prompts: options?.baseURL
+            ? []
+            : [
+                {
+                  type: 'text',
+                  key: 'baseURL',
+                  message: '网关地址（含 /ai/v1）',
+                  placeholder: PLACEHOLDER_BASE,
+                  validate: (v) =>
+                    /^https?:\/\/.+/.test(String(v ?? '').trim()) ? true : '需要一个 http(s) 地址',
+                },
+              ],
         },
       ],
 

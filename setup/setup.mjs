@@ -111,11 +111,15 @@ const quote = (value) => {
  */
 function run(cmd, args, { input, timeout = 300_000, shell } = {}) {
   const needsShell = shell ?? process.platform === 'win32'
+  // A generous buffer: `magpie plugin list --json` is already past 1 MB with a
+  // few dozen plugins installed, and spawnSync's 1 MB default truncates it
+  // mid-string, which parses as "Unterminated string" rather than a size error.
+  const buf = { encoding: 'utf8', input, timeout, maxBuffer: 64 * 1024 * 1024 }
   if (needsShell) {
     const line = [cmd, ...args].map(quote).join(' ')
-    return spawnSync(line, { encoding: 'utf8', input, timeout, shell: true })
+    return spawnSync(line, { ...buf, shell: true })
   }
-  return spawnSync(cmd, args, { encoding: 'utf8', input, timeout, shell: false })
+  return spawnSync(cmd, args, { ...buf, shell: false })
 }
 
 function tcb(args, { allowFail = false, input } = {}) {
@@ -152,6 +156,38 @@ const fingerprint = (key) =>
  * `%LOCALAPPDATA%\Programs\magpie`. Returning the full path also lets the
  * caller run it without a shell, so JSON arguments are not re-parsed.
  */
+/**
+ * magpie's own view of the plugin: which spec provides `cloudbase`, and which
+ * sign-in methods it offers.
+ *
+ * One call, because `plugin list --json` is over a megabyte once a few dozen
+ * plugins are installed.
+ *
+ * @returns {{name?: string, apiMethod?: number}}
+ */
+function readPluginInfo(magpie) {
+  const res = run(magpie, ['plugin', 'list', '--json'], { shell: false })
+  // stdout only. magpie also writes host log lines, and appending stderr after
+  // the JSON corrupts its tail (observed as "Bad escaped character in JSON").
+  const text = String(res.stdout ?? '')
+  const start = text.indexOf('{')
+  if (start === -1) return {}
+  let data
+  try {
+    data = JSON.parse(text.slice(start))
+  } catch {
+    return {}
+  }
+  const providers = Array.isArray(data?.providers) ? data.providers : []
+  const ours = providers.find((p) => p && p.id === 'cloudbase')
+  if (!ours) return {}
+  const name = typeof ours.spec === 'string' && ours.spec ? ours.spec : undefined
+  // The CLI's menu is 1-based; the JSON array is 0-based.
+  const methods = Array.isArray(ours.methods) ? ours.methods : []
+  const at = methods.findIndex((m) => m && m.type === 'api')
+  return { name, apiMethod: at === -1 ? undefined : at + 1 }
+}
+
 function resolveMagpie() {
   const name = process.platform === 'win32' ? 'magpie.exe' : 'magpie'
   const candidates = [
@@ -328,25 +364,42 @@ async function main() {
     process.exit(1)
   }
   const options = JSON.stringify({ baseURL: baseUrl })
+  // `plugin options` takes the PLUGIN's name, not the provider id. Passing
+  // `cloudbase` (the provider) answers 「no plugin "cloudbase"」, which is what
+  // happened before this lookup existed. Read the name magpie actually knows it
+  // by, from the provider it declares.
+  const { name: pluginName, apiMethod } = readPluginInfo(magpie)
   if (DRY) {
-    say(`    would run: ${magpie} plugin options cloudbase '${options}'`)
+    say(`    would run: ${magpie} plugin options ${pluginName ?? 'cloudbase'} '${options}'`)
     say('    and then sign in with the key above')
+  } else if (!pluginName) {
+    warn('the CloudBase plugin is not installed in magpie')
+    say('    install it first:  magpie plugin add github:ki11a-Conton/magpie-cloudbase')
+    say(`\n    KEY (save it now, it is not stored anywhere else on screen):\n    ${key}\n`)
+    process.exit(1)
   } else {
     // No shell here: the JSON argument must arrive exactly as written.
-    const opts = run(magpie, ['plugin', 'options', 'cloudbase', options], { shell: false })
+    const opts = run(magpie, ['plugin', 'options', pluginName, options], { shell: false })
     if (opts.status !== 0) {
-      warn('could not set the plugin options — is the plugin installed?')
-      say('    install it first:  magpie plugin add github:ki11a-Conton/magpie-cloudbase')
-      say(`    then run:  magpie plugin options cloudbase '${options}'`)
-      say(`    then:      magpie plugin login cloudbase   (paste the key printed below)`)
+      warn(`could not set the options on ${pluginName}`)
+      say(`    run it yourself:  magpie plugin options ${pluginName} '${options}'`)
+      say(`    then sign in:     magpie plugin login cloudbase`)
       say(`\n    KEY (save it now, it is not stored anywhere else on screen):\n    ${key}\n`)
       process.exit(1)
     }
-    ok('plugin options written')
+    ok(`plugin options written to ${pluginName}`)
 
-    const login = run(magpie, ['plugin', 'login', 'cloudbase'], { input: key, shell: false })
+    // Name the method: with three sign-in methods offered, `plugin login` opens
+    // a menu, and piping only the key would be read as the menu choice. The
+    // paste-a-key method is the one that accepts it directly.
+    const loginArgs = ['plugin', 'login', 'cloudbase']
+    if (apiMethod !== undefined) loginArgs.push(String(apiMethod))
+    const login = run(magpie, loginArgs, { input: `${key}\n`, shell: false })
     if (login.status === 0) ok('signed in')
-    else warn(`sign-in needs a manual run: magpie plugin login cloudbase\n    key: ${key}`)
+    else {
+      warn(`sign-in needs a manual run: magpie plugin login cloudbase ${apiMethod ?? ''}`.trim())
+      say(`    key: ${key}`)
+    }
   }
 
   // ---- 7. prove it --------------------------------------------------------

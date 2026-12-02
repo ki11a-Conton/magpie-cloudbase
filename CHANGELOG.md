@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.1 — 2026-12-02
+
+修 `setup.mjs` 的两个真 bug：脚本的第 6 步一直是失败的。
+
+- **`magpie plugin options` 要的是插件名，不是 provider 名**：脚本传的是 `cloudbase`，
+  magpie 回「no plugin "cloudbase"」，选项从未写入；连它给出的提示也是错的。
+  现在从 `plugin list --json` 的 `providers[].spec` 读出真实插件名。
+- **`plugin list --json` 超过 1 MB 被截断**：`spawnSync` 默认 `maxBuffer` 是 1 MB，
+  装了十几个插件后输出就已越过，JSON 从字符串中间断开，报的是
+  「Unterminated string」而不是大小错误。上限提到 64 MB。
+- **自动登录拿不到密钥**：现在有三种登录方式，`plugin login` 会先开菜单，
+  只喂密钥会被当成菜单选择。改为按 `providers[].methods` 找到「手动填密钥」的序号，
+  显式传给 CLI。
+- 手动填密钥时不再重复询问网关地址（已写进 options 就不问），
+  否则脚本化登录会被一个多余的提示挡住。
+- 实测：`✓ plugin options written` → `✓ signed in` → `✓ chat 2230 ms`，全程无需手工。
+- 31 个用例 / 93 个断言、检查器 0 fail。
+
+## 0.6.0 — 2026-12-02
 ## 0.6.0 — 2026-12-02
 
 来自 [@MYCF711](https://github.com/MYCF711) 的 [PR #1](https://github.com/ki11a-Conton/magpie-cloudbase/pull/1)，
@@ -201,5 +220,6 @@ PR 里两项「没验到」的，本机环境恰好可以验，均通过：
 ## 0.1.0
 
 首个可有可无的版本，未发 npm。
+
 
 
