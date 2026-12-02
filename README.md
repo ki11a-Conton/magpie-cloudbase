@@ -32,22 +32,23 @@ magpie plugin login cloudbase      # pick 「用 CloudBase 账号登录」
 
 What happens on that sign-in:
 
-1. if there is no CloudBase CLI, one is downloaded into magpie's config folder
-   (about 20 MB, once);
-2. a browser authorization page opens (device code — the link and code are also
+1. a browser authorization page opens (device code — the link and code are also
    printed, so a headless machine works);
-3. your environments are listed; the plugin looks for an existing `ai-gateway`
+2. your environments are listed; the plugin looks for an existing `ai-gateway`
    and reuses it if found;
-4. otherwise it deploys the bundled gateway with a **fresh key minted on this
+3. otherwise it deploys the bundled gateway with a **fresh key minted on this
    machine** (first run takes 1–2 minutes);
-5. the gateway URL and key are stored in magpie and a request is sent to prove
+4. the gateway URL and key are stored in magpie and a request is sent to prove
    the chain works.
 
-Re-running is safe: an existing gateway is reused, and a deploy always carries
-every key already in the function — a deploy never revokes the others.
+The CloudBase CLI is a normal dependency, so it arrives with the plugin — the
+install downloads about 6 MB once, rather than the sign-in having to fetch it.
 
 > Keys are per machine and per environment. Nothing is shared between users,
 > nothing is committed, and the plugin prints only a fingerprint.
+
+Re-running is safe: an existing gateway is reused, and a deploy always carries
+every key already in the function — a deploy never revokes the others.
 
 ### Manual sign-in
 

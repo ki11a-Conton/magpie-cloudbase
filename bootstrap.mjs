@@ -35,24 +35,25 @@ const quote = (value) => {
 /**
  * Where the CloudBase CLI is.
  *
- * The plugin is installed under magpie's plugin folder, so it has no
- * `node_modules` of its own to walk up from. tcb lives either on PATH or, when
- * the user ran the setup script, in the checkout they cloned — where a local
- * `~/.magpie-cloudbase` cache is the reliable guess. npx is the last resort.
+ * `@cloudbase/cli` is a normal dependency of this package, so magpie installs
+ * it together with the plugin. That placement is the whole point: the ~6 MB
+ * download happens while the user is installing the plugin anyway, instead of
+ * inside a sign-in that has 60 s to answer — doing it there was measured at
+ * 31 s, over half the budget.
+ *
+ * Order: a CLI the user already has on PATH (they may use it themselves), the
+ * copy installed alongside this package, and only then npx as a last resort.
  */
 export function resolveTcb() {
-  const bin = process.platform === 'win32' ? 'tcb.cmd' : 'tcb'
-
   const onPath = String(process.env.PATH ?? '')
     .split(path.delimiter)
     .filter(Boolean)
-    .map((dir) => path.join(dir, bin))
+    .map((dir) => path.join(dir, process.platform === 'win32' ? 'tcb.cmd' : 'tcb'))
     .find((candidate) => fs.existsSync(candidate))
   if (onPath) return { cmd: onPath, pre: [], how: 'PATH' }
 
-  // The setup script installs the CLI into this plugin's own cache.
-  const cached = path.join(pluginCacheDir(), 'node_modules', '.bin', bin)
-  if (fs.existsSync(cached)) return { cmd: cached, pre: [], how: 'cache' }
+  const installed = findInstalledTcb()
+  if (installed) return installed
 
   return {
     cmd: process.platform === 'win32' ? 'npx.cmd' : 'npx',
@@ -61,19 +62,49 @@ export function resolveTcb() {
   }
 }
 
-/** A writable directory for the CLI and its scratch files. */
+/**
+ * A CLI that is already on disk — never one that would have to be downloaded.
+ *
+ * Walks up from this package looking for the `@cloudbase/cli` that ships as our
+ * dependency. When magpie installs a plugin it lands in the shared
+ * `plugins/node_modules`, one level above the package folder, so the walk has to
+ * cover both shapes.
+ */
+export function findInstalledTcb() {
+  const bin = process.platform === 'win32' ? 'tcb.cmd' : 'tcb'
+  const entry = path.join('@cloudbase', 'cli', 'bin', 'tcb')
+
+  for (let dir = packageRoot(); ; dir = path.dirname(dir)) {
+    const shim = path.join(dir, 'node_modules', '.bin', bin)
+    if (fs.existsSync(shim)) return { cmd: shim, pre: [], how: 'dependency' }
+    // Some layouts ship the package without a `.bin` shim; its own entry point
+    // works just as well when node runs it.
+    const file = path.join(dir, 'node_modules', entry)
+    if (fs.existsSync(file)) return { cmd: process.execPath, pre: [file], how: 'dependency' }
+    if (path.dirname(dir) === dir) break
+  }
+
+  // The setup script, and versions before the CLI became a dependency, kept a
+  // private copy here.
+  const cached = path.join(pluginCacheDir(), 'node_modules', '.bin', bin)
+  if (fs.existsSync(cached)) return { cmd: cached, pre: [], how: 'cache' }
+
+  return undefined
+}
+
+/** A writable directory for the CLI's scratch files. */
 export function pluginCacheDir() {
   const base = process.env.MAGPIE_CONFIG_DIR || path.join(os.homedir(), '.config', 'magpie')
   return path.join(base, 'cloudbase-setup')
 }
 
 /**
- * The CLI, installing it into this plugin's own cache when it is nowhere else.
+ * The CLI to run, installing one only if the dependency is somehow absent.
  *
- * A plugin cannot assume the user has `tcb` on PATH or a checkout with
- * `node_modules` in it — the plugin folder magpie loads has neither. Installing
- * a private copy under magpie's config dir is the only path that works for
- * everyone, and it happens once (about 20 MB).
+ * With `@cloudbase/cli` in `dependencies` this normally returns immediately:
+ * magpie already installed it. The download path stays as a repair for an
+ * install that predates the dependency or went wrong, and by then we are inside
+ * a callback with minutes to spend, not in `authorize`.
  *
  * @param {(line: string) => void} [onProgress]
  */
@@ -92,7 +123,7 @@ export function ensureTcb(onProgress = () => {}) {
     `${JSON.stringify({ name: 'cloudbase-setup', private: true, version: '0.0.0' }, null, 2)}\n`,
     'utf8'
   )
-  onProgress('正在下载 CloudBase CLI（约 20MB，只需一次）…')
+  onProgress('正在下载 CloudBase CLI（只需一次）…')
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
   const res = spawnSync(
     [npm, 'install', '--no-audit', '--no-fund', '@cloudbase/cli@3'].map(quote).join(' '),
@@ -344,27 +375,6 @@ export function pollDeviceLogin(session, { signal } = {}) {
     }
     setTimeout(tick, session.intervalMs)
   })
-}
-
-/**
- * Whether a real CloudBase CLI is already installed here — without downloading
- * one.
- *
- * `resolveTcb` always answers something (falling back to npx, which would fetch
- * the package on use), but the fast path in `authorize` must not trigger that:
- * it has 60 s and a download eats most of it. Sign-in state is only meaningful
- * when there is an actual local binary, so this returns undefined otherwise.
- */
-export function findInstalledTcb() {
-  const bin = process.platform === 'win32' ? 'tcb.cmd' : 'tcb'
-  for (const dir of String(process.env.PATH ?? '').split(path.delimiter)) {
-    if (!dir) continue
-    const candidate = path.join(dir, bin)
-    if (fs.existsSync(candidate)) return { cmd: candidate, pre: [], how: 'PATH' }
-  }
-  const cached = path.join(pluginCacheDir(), 'node_modules', '.bin', bin)
-  if (fs.existsSync(cached)) return { cmd: cached, pre: [], how: 'cache' }
-  return undefined
 }
 
 /** A fresh key for this machine. Never shared, never committed. */

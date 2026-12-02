@@ -52,7 +52,7 @@ test('resolveTcb always returns something runnable-looking', () => {
   const tcb = resolveTcb()
   expect(typeof tcb.cmd).toBe('string')
   expect(Array.isArray(tcb.pre)).toBe(true)
-  expect(['PATH', 'cache', 'npx']).toContain(tcb.how)
+  expect(['PATH', 'dependency', 'cache', 'npx']).toContain(tcb.how)
 })
 
 test('ensureTcb returns the resolved CLI without downloading when one exists', () => {
@@ -99,7 +99,7 @@ test('findInstalledTcb never falls back to a download', () => {
   // findInstalledTcb must not.
   const found = findInstalledTcb()
   expect(found === undefined || typeof found.cmd === 'string').toBe(true)
-  if (found) expect(['PATH', 'cache']).toContain(found.how)
+  if (found) expect(['PATH', 'dependency', 'cache']).toContain(found.how)
   else expect(found).toBeUndefined()
 })
 
@@ -164,3 +164,4 @@ test('deployGateway joins every key, so a deploy does not revoke the others', ()
   const config = JSON.parse(written[0])
   expect(config.functions[0].envVariables.GATEWAY_KEYS).toBe('k1,k2')
 })
+
