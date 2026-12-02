@@ -1,6 +1,6 @@
 {
   "name": "@ki11a-conton/opencode-cloudbase-auth",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "CloudBase gateway: an OpenAI-compatible endpoint you host yourself on WeChat CloudBase, with local prompt sanitizing",
   "type": "module",
   "main": "./index.mjs",

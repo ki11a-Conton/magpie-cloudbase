@@ -18,12 +18,9 @@
 // `_internal` and never at the top level.
 import { createSanitizer, scrubBody } from './sanitize.mjs'
 import {
-  ensureTcb,
   findInstalledTcb,
   isSignedIn,
   startLogin,
-  beginDeviceLogin,
-  pollDeviceLogin,
   listEnvironments,
   findGateway,
   deployGateway,
@@ -295,52 +292,63 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
               }
             }
 
-            // Not signed in: begin the device flow directly over HTTP.
+            // Not signed in: start the CLI's device flow and lift the URL out.
             //
-            // The CLI can do this too (`tcb login --flow device`), but it costs
-            // a second of process startup before it touches the network, and on
-            // a machine with no CLI it first downloads 20 MB — measured at 31 s,
-            // over half of the 60 s this call gets. The endpoint the CLI itself
-            // posts to answers in about 200 ms with the same URL and user code.
+            // `tcb login` is the right tool because it does the whole dance
+            // itself — it polls for the token AND writes the credential file
+            // that provisioning reads. Doing the polling over HTTP by hand was
+            // a dead end: it spends the user code, and the CLI would then start
+            // a *second* sign-in with a new code that nobody is looking at.
+            //
+            // It costs about 4.4 s to print the URL, 7% of the 60 s available
+            // here, now that the CLI ships as a dependency instead of being
+            // downloaded on first use.
+            const tcb = findInstalledTcb()
+            if (!tcb) {
+              return {
+                type: 'failed',
+                error: '没有找到 CloudBase CLI。请重新安装插件（magpie plugin remove cloudbase 后重新 add），它会随插件一起装上。',
+              }
+            }
+
             log('info', '正在获取 CloudBase 授权链接…')
-            let session
-            try {
-              session = await beginDeviceLogin()
-            } catch (e) {
-              return { type: 'failed', error: String(e?.message || e) }
+            const login = startLogin(tcb, { signal })
+            const seen = await login.urlSeen
+
+            if (!seen.url) {
+              // No link: the CLI found a sign-in already, or failed outright.
+              // Either way it settles at once, so finishing here is not a wait.
+              const finished = await login.finished
+              if (!finished.ok) {
+                return {
+                  type: 'failed',
+                  error: `登录未完成：${finished.output.trim().slice(-200)}`,
+                }
+              }
+              return {
+                url: '',
+                instructions: '已登录 CloudBase，正在准备网关…',
+                method: 'auto',
+                opened: false,
+                callback: () => provision(tcb),
+              }
             }
 
             return {
-              url: session.url,
-              instructions: `在浏览器中确认用户码 ${session.userCode}，然后回到这里`,
+              url: seen.url,
+              instructions: `在浏览器中确认用户码 ${seen.userCode ?? ''}，然后回到这里`,
               method: 'auto',
-              // The CLI must NOT open the page: magpie opens the `url` above.
-              // `opened: false` is what tells it to.
+              // The CLI is told TCB_NO_BROWSER=1, so magpie opens the page.
               opened: false,
-              // Approval happens here, where the host allows 600 s — ten times
-              // the budget `authorize` gets, and the same ten minutes the
-              // device code itself lives for.
               callback: async (_code, ctx) => {
-                const approved = await pollDeviceLogin(session, { signal: ctx?.signal })
-                if (!approved.ok) {
+                // The CLI is polling on its own and writes the credential when
+                // the user approves; this only waits. 600 s here, against the
+                // device code's own 10-minute life.
+                const finished = await login.finished
+                if (!finished.ok) {
                   return {
                     type: 'failed',
-                    error: approved.expired
-                      ? `授权超时。请重新登录，访问 ${session.url} 后输入用户码 ${session.userCode}`
-                      : `授权未完成。若浏览器没自动打开，请访问 ${session.url} 并输入用户码 ${session.userCode}`,
-                  }
-                }
-                // Approved. The CLI is what writes the credential file the rest
-                // of provisioning reads, so run it now — already authorized, so
-                // it returns without asking anything.
-                log('info', '授权成功，正在准备网关…')
-                const tcb = ensureTcb(log.bind(null, 'info'))
-                if (tcb.ok === false) return { type: 'failed', error: tcb.error }
-                if (!isSignedIn(tcb)) {
-                  const login = startLogin(tcb, { noBrowser: true })
-                  const done = await login.finished
-                  if (!done.ok) {
-                    return { type: 'failed', error: `凭据未能写入：${done.output.trim().slice(-200)}` }
+                    error: `授权未完成。若浏览器没自动打开，请访问 ${seen.url} 并输入用户码 ${seen.userCode ?? ''}`,
                   }
                 }
                 return provision(tcb)
