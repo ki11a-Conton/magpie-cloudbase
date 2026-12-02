@@ -36,6 +36,23 @@ From a checkout instead — same thing, no registry involved:
 magpie plugin add github:ki11a-Conton/magpie-cloudbase
 ```
 
+### First run: claim the quota
+
+An environment does not come with the growth plan's 10 亿 tokens — they are
+claimed once, at 微信公众平台 → 开发计划. Skipping that gives you a working
+gateway whose every call fails on quota, which is a confusing way to find out.
+
+The login list therefore starts with **「首次使用：先领取 10 亿 tokens」**, which
+opens that page for you. It cannot sign you in — claiming hands back no
+credential — so it says what to pick next. The page link is intentionally the
+bare path: the address your own browser shows carries a `token=` that is *your
+session*, and a link copied from it opens as you or bounces to login, so it is
+not shareable.
+
+After claiming, check it took effect at your own console page — the plugin links
+this one for you, built from your environment id:
+`https://tcb.cloud.tencent.com/dev?envId=<yours>#/ai?tab=quick-start`
+
 What happens on that sign-in:
 
 1. a browser authorization page opens (device code — the link and code are also

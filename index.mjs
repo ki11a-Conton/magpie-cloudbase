@@ -52,6 +52,27 @@ const PLACEHOLDER_BASE = 'https://<env>-<n>.ap-shanghai.app.tcloudbase.com/ai/v1
 const QUOTA_TTL_MS = 60_000
 const DEBUG_TIMEOUT_MS = 8_000
 
+// Where the growth plan's 10 亿 tokens are claimed.
+//
+// The address in the WeChat dashboard carries a `token=` that is the *session*
+// of whoever is looking at it, so it cannot be shared: a link copied from one
+// account opens the page as that account, or bounces to login. The bare path
+// below is the same page without it — it resolves to a login screen for whoever
+// opens it and then shows their own 开发计划. That is the only form that works
+// for every user.
+const CLAIM_URL = 'https://mp.weixin.qq.com/wxamp/subApp/devplan/home'
+
+/**
+ * The console page that shows whether the AI service is actually on for an
+ * environment, and how much of the plan is left.
+ *
+ * `envId` is theirs, so this is built per account rather than hardcoded.
+ */
+const consoleAIUrl = (envId) =>
+  `https://tcb.cloud.tencent.com/dev${
+    envId ? `?envId=${encodeURIComponent(envId)}` : ''
+  }#/ai?tab=quick-start`
+
 /**
  * The six text models the growth plan covers (官方 ai-inspire-plan「文本模型」一栏).
  *
@@ -185,7 +206,12 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
           // looks broken to whoever just clicked "sign in" — it is actually the
           // machine already being set up, and the user should read that rather
           // than wonder why nothing appeared.
-          note: `这台电脑已经配置过，直接复用了网关 ${cached.envId}，不需要再走一遍浏览器授权。若要换账号或换环境，删掉 magpie 配置目录下的 cloudbase-setup/state.json 再登录。`,
+          //
+          // The console link is per account, so it points at their own page.
+          note:
+            `这台电脑已经配置过，直接复用了网关 ${cached.envId}，不需要再走一遍浏览器授权。` +
+            `用量与额度可在 ${consoleAIUrl(cached.envId)} 查看。` +
+            `若要换账号或换环境，删掉 magpie 配置目录下的 cloudbase-setup/state.json 再登录。`,
         },
       }
     }
@@ -257,7 +283,14 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
       type: 'success',
       key: keys[0],
       accountId: envId,
-      metadata: { baseURL: base, envId, deployed: !picked.deployed },
+      metadata: {
+        baseURL: base,
+        envId,
+        deployed: !picked.deployed,
+        // Where their own quota and usage live. Built from their envId, so it
+        // opens the right page rather than a generic console home.
+        note: `网关已就绪。用量与剩余额度可在 ${consoleAIUrl(envId)} 查看；若这里是空的，说明成长计划的 10 亿 tokens 还没领取，去 ${CLAIM_URL} 领取后再试。`,
+      },
     }
   }
 
@@ -284,6 +317,48 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
       maxConcurrency: Number(options.maxConcurrency) > 0 ? Number(options.maxConcurrency) : 4,
 
       methods: [
+        // ---- first run: claim the quota -------------------------------------
+        //
+        // The growth plan's 10 亿 tokens are not granted by having an
+        // environment — they are claimed once, in the WeChat dashboard. Someone
+        // who skips that gets a working gateway and quota errors on every
+        // call, so the claim is offered as a sign-in method of its own, ahead of
+        // the one that actually signs in.
+        //
+        // It cannot complete a sign-in: claiming hands back no credential. If
+        // the machine is already authorised it goes straight on to configuring
+        // the gateway, which makes this the one-step path for anyone returning.
+        {
+          type: 'oauth',
+          label: '首次使用：先领取 10 亿 tokens（微信公众平台）',
+          async authorize() {
+            const cached = readState()
+            const consoleUrl = consoleAIUrl(cached?.envId)
+            return {
+              url: CLAIM_URL,
+              instructions:
+                `在打开的页面点「领取」（需要微信小程序账号，且该账号已开通云开发）。` +
+                `领取后可在 ${consoleUrl} 确认 AI 服务是否已开启。` +
+                `完成后再选「用 CloudBase 账号登录」，由这里部署网关并取密钥。`,
+              method: 'auto',
+              opened: false,
+              callback: async () => {
+                // Claiming itself yields nothing to keep, so reuse an existing
+                // sign-in if there is one; otherwise say exactly what to do next
+                // rather than pretending this authorised anything.
+                const tcb = findInstalledTcb()
+                if (tcb && isSignedIn(tcb)) return provision(tcb)
+                return {
+                  type: 'failed',
+                  error:
+                    '领取页面已打开，但领取本身不产生凭据。请在领取完成后，重新点击登录并选择「用 CloudBase 账号登录」，' +
+                    `由它部署网关并取密钥。领取页：${CLAIM_URL}`,
+                }
+              },
+            }
+          },
+        },
+
         // ---- one click: browser → deploy → key ------------------------------
         //
         // The oauth contract is two-phase, and that is the whole point:
@@ -369,7 +444,12 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
 
             return {
               url: seen.url,
-              instructions: `在浏览器中确认用户码 ${seen.userCode ?? ''}，然后回到这里`,
+              instructions:
+                `在浏览器中确认用户码 ${seen.userCode ?? ''}，然后回到这里` +
+                // Said here as well as in the claim method, because skipping the
+                // claim is the one mistake invisible until the first request
+                // fails with a quota error.
+                `。若你还没领取成长计划的 10 亿 tokens，请先到 ${CLAIM_URL} 领取（微信公众平台 → 开发计划）。`,
               method: 'auto',
               // The CLI is told TCB_NO_BROWSER=1, so magpie opens the page.
               opened: false,

@@ -50,12 +50,16 @@ test('offers one-click browser sign-in and a manual fallback', () => {
   expect(types).toContain('oauth')
   expect(types).toContain('api')
 
-  // Two oauth entries, because the default one short-circuits on a machine that
-  // is already set up. Without a forced variant, clicking "sign in" on such a
-  // machine finishes in seconds with no browser and looks like nothing happened.
+  // Three oauth entries: claiming the quota (it yields no credential on its own,
+  // so it is deliberately not a sign-in), the one-click sign-in, and the forced
+  // one for switching account. All three must describe rather than block.
   const oauthMethods = hooks.auth.methods.filter((m) => m.type === 'oauth')
-  expect(oauthMethods.length).toBe(2)
+  expect(oauthMethods.length).toBe(3)
   for (const m of oauthMethods) expect(typeof m.authorize).toBe('function')
+
+  // The claim one comes first: a user who skips it gets quota errors on every
+  // call, and nothing else in the flow would tell them why.
+  expect(oauthMethods[0].label).toContain('领取')
 
   const oneClick = hooks.auth.methods.find((m) => m.type === 'oauth')
   expect(typeof oneClick.authorize).toBe('function')
