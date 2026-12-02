@@ -26,15 +26,12 @@ this plugin.
 to your own environment, and takes the key itself — you never copy a key by hand.
 
 ```sh
-magpie plugin add @ki11a-conton/magpie-cloudbase
+magpie plugin add github:ki11a-Conton/magpie-cloudbase
 magpie plugin login cloudbase      # pick 「用 CloudBase 账号登录」
 ```
 
-From a checkout instead — same thing, no registry involved:
-
-```sh
-magpie plugin add github:ki11a-Conton/magpie-cloudbase
-```
+> Not on npm yet — `magpie plugin add @ki11a-conton/magpie-cloudbase` will
+> answer 404 until it is published. Install from GitHub as above.
 
 ### First run: claim the quota
 
