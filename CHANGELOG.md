@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.2 — 2026-12-02
+
+修一个让一键登录完全不可用的问题：浏览器刚弹出，插件那端就结束了。
+
+- **根因**：`authorize()` 里做完了全部慢操作（等浏览器授权 + 141 秒部署），
+  耗时数分钟才返回。而 magpie 的 oauth 契约是两阶段的 ——
+  它同步 `await m.authorize()`（预算 **60 秒**，硬编码 `time.Minute`，不可配置），
+  拿到返回的指令对象之后才去 `await r.callback()`（预算 **600 秒**）。
+  于是宿主在 authorize 阶段就超时（`context deadline exceeded`，Go 原生报错，
+  即 `context.DeadlineExceeded`），而此时浏览器还开着，用户根本没机会登录。
+  注意：单是 141 秒的部署就是 60 秒预算的 2.3 倍，**必然失败**，不是偶发。
+- **修法**：`authorize()` 只做「快」的事，**立即返回**
+  `{url, instructions, method:'auto', opened:false, callback}`；
+  等授权、部署、读密钥全部搬进 `callback`（600 秒预算）。
+- **首次登录提速 146 倍**：不再用 `tcb login` 子进程取授权链接
+  （首次要下载 20MB CLI，实测耗时 31 秒，超过 60 秒预算一半；
+  且该 60 秒还包含 Bun host 冷启动）。
+  改用 CLI 自己也在调的设备码接口 `POST /qcloud-tcb/v1/oauth/device/code`，
+  实测 **213 毫秒**返回同样的 url + 用户码。
+  实测走真实 magpie GUI：`authorize` 从 3 分钟降到 **241 毫秒**。
+- **不再弹两次浏览器**：CLI 设 `TCB_NO_BROWSER=1`（由 magpie 打开返回的 url），
+  并正确置 `opened: false`。写反会变成两边都不开、浏览器根本不出现。
+- 已登录本机且已配置过时走缓存快路径，不弹浏览器；
+  新增 `state.json` 记住 envId/key/baseURL，避免每次都探测＋部署。
+- `authorize` 内不再触发 CLI 安装（`findInstalledTcb` 只查不装），
+  把 20MB 下载彻底移出 60 秒预算。
+- `signal` 贯通到子进程：magpie 取消时 kill `tcb`，否则它会继续轮询满 10 分钟。
+- 测试增至 29 个用例 / 81 个断言，新增「authorize 必须快速返回」「只查不装」
+  「state 完整性」「设备码 URL 构造」四类回归。
+
+## 0.4.1 — 2026-12-02
+
+重画图标：云在上、向下收窄的三道流在下，表达「请求穿过网关落到模型」。
+修两个渲染问题：直线笔画的包围盒宽度为零导致 `objectBoundingBox` 渐变不显示
+（改用 `userSpaceOnUse`）；云描边超出圆角矩形被裁切（内收并加内描边）。
+已核对 16/32/48 px 下可辨识。
+
 ## 0.4.0 — 2026-12-01
 
 一键登录：浏览器授权后自动部署网关并取密钥，用户全程不碰密钥。

@@ -19,14 +19,19 @@
 import { createSanitizer, scrubBody } from './sanitize.mjs'
 import {
   ensureTcb,
+  findInstalledTcb,
   isSignedIn,
   startLogin,
+  beginDeviceLogin,
+  pollDeviceLogin,
   listEnvironments,
   findGateway,
   deployGateway,
   ensureService,
   gatewayUrl,
   mintKey,
+  readState,
+  writeState,
 } from './bootstrap.mjs'
 
 const PROVIDER = 'cloudbase'
@@ -142,6 +147,90 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
     return fetch(`${base}${path}`, { method, headers, signal })
   }
 
+  /**
+   * Everything slow: pick an environment, find or deploy the gateway, read the
+   * key back.
+   *
+   * Called from the oauth `callback`, never from `authorize` — the host cuts
+   * `authorize` off early, while it is prepared to wait on a callback.
+   */
+  async function provision(tcb) {
+    // A previous run already worked this out: reuse it. Re-signing in on a
+    // machine that is set up should not cost a minute of CLI round trips.
+    const cached = readState()
+    if (cached && cached.key && cached.baseURL) {
+      log('info', `复用上次的网关：${cached.envId}`)
+      return {
+        type: 'success',
+        key: cached.key,
+        accountId: cached.envId,
+        metadata: { baseURL: cached.baseURL, envId: cached.envId, deployed: false },
+      }
+    }
+
+    const envs = listEnvironments(tcb)
+    if (!envs.length) {
+      return {
+        type: 'failed',
+        error: '这个账号下没有云开发环境。请先在云开发控制台创建环境并领取成长计划额度。',
+      }
+    }
+
+    // Prefer an environment that already runs the gateway; otherwise the first.
+    // Each probe is a CLI round trip, so stop at the first hit.
+    let picked
+    for (const env of envs) {
+      const found = findGateway(tcb, env.EnvId)
+      if (found) {
+        picked = { env, found, deployed: true }
+        break
+      }
+    }
+    if (!picked) {
+      const env = envs[0]
+      log('info', `在 ${env.EnvId} 部署网关（首次约需 1–2 分钟）…`)
+      const key = mintKey()
+      // Deploying replaces the whole GATEWAY_KEYS variable, so any key already
+      // in the function must be carried over or it is revoked. Re-read here
+      // rather than trusting the loop above: a transient failure there must not
+      // turn into a silent key wipe.
+      const existing = findGateway(tcb, env.EnvId)
+      const carried = existing?.keys ?? []
+      const deployed = deployGateway(tcb, env.EnvId, [...carried, key])
+      if (!deployed.ok) {
+        return {
+          type: 'failed',
+          error: `部署失败：${String(deployed.output).trim().split('\n').slice(-3).join(' ')}`,
+        }
+      }
+      ensureService(tcb, env.EnvId)
+      picked = { env, found: { keys: [key, ...carried] }, deployed: false }
+    }
+
+    const envId = picked.env.EnvId
+    const keys = picked.found.keys ?? []
+    if (!keys.length) {
+      return {
+        type: 'failed',
+        error: `${envId} 里的 ai-gateway 没有 GATEWAY_KEYS。重新运行 setup 或删除该函数后重试。`,
+      }
+    }
+    const base = gatewayUrl(tcb, envId)
+    if (!base) {
+      return { type: 'failed', error: '无法推导网关地址，请检查 HTTP 访问服务是否存在 /ai。' }
+    }
+
+    log('info', `${picked.deployed ? '复用已部署的' : '已部署新的'}网关：${envId}`)
+    // Remember it so the next sign-in is instant instead of another deploy.
+    writeState({ envId, key: keys[0], baseURL: base })
+    return {
+      type: 'success',
+      key: keys[0],
+      accountId: envId,
+      metadata: { baseURL: base, envId, deployed: !picked.deployed },
+    }
+  }
+
   return {
     // Declare the provider only when the user has not configured it: `??=`
     // keeps whatever plugins.json already says.
@@ -165,100 +254,97 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
       maxConcurrency: Number(options.maxConcurrency) > 0 ? Number(options.maxConcurrency) : 4,
 
       methods: [
-        // ---- one click: browser → deploy → key, all from here ----------------
+        // ---- one click: browser → deploy → key ------------------------------
         //
-        // `type: 'oauth'` is the only shape that can run work and report
-        // progress, so the whole bootstrap lives in `authorize`. The browser
-        // step is the CLI's device flow; we stream its output to lift the URL
-        // out (it blocks until approved, so it cannot be run to completion).
+        // The oauth contract is two-phase, and that is the whole point:
+        //
+        //   authorize() returns a *description* of the sign-in quickly, carrying
+        //   a `callback`; the slow work — waiting for the browser, deploying,
+        //   reading the key back — belongs in that callback.
+        //
+        // Verified against magpie's own compatibility layer
+        // (opencode-autoclaw-auth/opencode2.mjs): it does
+        // `const r = await m.authorize(...)` and only then awaits `r.callback()`.
+        // So anything slow inside `authorize()` is what gets cut off by the
+        // host's deadline — the browser would still be open while magpie had
+        // already given up, which is the failure users reported.
         {
           type: 'oauth',
           label: '用 CloudBase 账号登录（自动部署并取密钥）',
-          async authorize() {
-            // Progress goes to magpie's own log: a deploy takes a minute or two
-            // and the user needs to see that something is happening.
-            const note = (line) => log('info', line)
+          async authorize(inputs, { signal } = {}) {
+            // Nothing in `authorize` may be slow: the host gives this call 60 s
+            // and answers nothing else meanwhile. In particular `ensureTcb`
+            // must not run here — on a machine without the CLI it downloads
+            // 20 MB, which alone was measured at 31 s. It is called in the
+            // callback instead, where the budget is 600 s.
 
-            const tcb = ensureTcb(note)
-            if (tcb.ok === false) return { type: 'failed', error: tcb.error }
+            // Already signed in on this machine: nothing to authorize. Hand
+            // back a callback that resolves immediately, so the common second
+            // run never opens a browser it does not need.
+            const cached = readState()
+            if (cached) {
+              const tcb = findInstalledTcb()
+              if (tcb && isSignedIn(tcb)) {
+                return {
+                  url: '',
+                  instructions: '本机已登录 CloudBase，正在复用已配置的网关…',
+                  method: 'auto',
+                  opened: false,
+                  callback: () => provision(tcb),
+                }
+              }
+            }
 
-            // Already signed in on this machine: skip the browser entirely.
-            let login
-            if (!isSignedIn(tcb)) {
-              note('正在打开 CloudBase 授权页面…')
-              login = startLogin(tcb)
-              const seen = await login.urlSeen
-              if (!seen.url) {
-                const r = await login.finished
-                if (!r.ok) return { type: 'failed', error: `登录未完成：${r.output.trim().slice(-200)}` }
-              } else {
-                // Hand the link to the user; the CLI waits for the approval.
-                const done = await login.finished
-                if (!done.ok) {
+            // Not signed in: begin the device flow directly over HTTP.
+            //
+            // The CLI can do this too (`tcb login --flow device`), but it costs
+            // a second of process startup before it touches the network, and on
+            // a machine with no CLI it first downloads 20 MB — measured at 31 s,
+            // over half of the 60 s this call gets. The endpoint the CLI itself
+            // posts to answers in about 200 ms with the same URL and user code.
+            log('info', '正在获取 CloudBase 授权链接…')
+            let session
+            try {
+              session = await beginDeviceLogin()
+            } catch (e) {
+              return { type: 'failed', error: String(e?.message || e) }
+            }
+
+            return {
+              url: session.url,
+              instructions: `在浏览器中确认用户码 ${session.userCode}，然后回到这里`,
+              method: 'auto',
+              // The CLI must NOT open the page: magpie opens the `url` above.
+              // `opened: false` is what tells it to.
+              opened: false,
+              // Approval happens here, where the host allows 600 s — ten times
+              // the budget `authorize` gets, and the same ten minutes the
+              // device code itself lives for.
+              callback: async (_code, ctx) => {
+                const approved = await pollDeviceLogin(session, { signal: ctx?.signal })
+                if (!approved.ok) {
                   return {
                     type: 'failed',
-                    error: `授权未完成。若浏览器没自动打开，请访问 ${seen.url}${
-                      seen.userCode ? ` 并输入用户码 ${seen.userCode}` : ''
-                    }`,
+                    error: approved.expired
+                      ? `授权超时。请重新登录，访问 ${session.url} 后输入用户码 ${session.userCode}`
+                      : `授权未完成。若浏览器没自动打开，请访问 ${session.url} 并输入用户码 ${session.userCode}`,
                   }
                 }
-              }
-            }
-
-            const envs = listEnvironments(tcb)
-            if (!envs.length) {
-              return { type: 'failed', error: '这个账号下没有云开发环境。请先在云开发控制台创建环境并领取成长计划额度。' }
-            }
-
-            // Prefer an environment that already runs the gateway; otherwise the
-            // first one. A growth-plan environment is the one the user wants,
-            // and it is usually the personal-plan one.
-            let picked
-            for (const env of envs) {
-              const found = findGateway(tcb, env.EnvId)
-              if (found) {
-                picked = { env, found, deployed: true }
-                break
-              }
-            }
-            if (!picked) {
-              const env = envs[0]
-              note(`在 ${env.EnvId} 部署网关（首次约需 1–2 分钟）…`)
-              const key = mintKey()
-              // Deploying replaces the whole GATEWAY_KEYS variable, so any key
-              // already in the function must be carried over or it is revoked.
-              // Re-read here rather than trusting the loop above: a transient
-              // failure there must not turn into a silent key wipe.
-              const existing = findGateway(tcb, env.EnvId)
-              const carried = existing?.keys ?? []
-              const deployed = deployGateway(tcb, env.EnvId, [...carried, key])
-              if (!deployed.ok) {
-                return {
-                  type: 'failed',
-                  error: `部署失败：${String(deployed.output).trim().split('\n').slice(-3).join(' ')}`,
+                // Approved. The CLI is what writes the credential file the rest
+                // of provisioning reads, so run it now — already authorized, so
+                // it returns without asking anything.
+                log('info', '授权成功，正在准备网关…')
+                const tcb = ensureTcb(log.bind(null, 'info'))
+                if (tcb.ok === false) return { type: 'failed', error: tcb.error }
+                if (!isSignedIn(tcb)) {
+                  const login = startLogin(tcb, { noBrowser: true })
+                  const done = await login.finished
+                  if (!done.ok) {
+                    return { type: 'failed', error: `凭据未能写入：${done.output.trim().slice(-200)}` }
+                  }
                 }
-              }
-              ensureService(tcb, env.EnvId)
-              picked = { env, found: { keys: [key, ...carried] }, deployed: false }
-            }
-
-            const envId = picked.env.EnvId
-            const keys = picked.found.keys ?? []
-            if (!keys.length) {
-              return {
-                type: 'failed',
-                error: `${envId} 里的 ${'ai-gateway'} 没有 GATEWAY_KEYS。重新运行 setup 或删除该函数后重试。`,
-              }
-            }
-            const base = gatewayUrl(tcb, envId)
-            if (!base) return { type: 'failed', error: '无法推导网关地址，请检查 HTTP 访问服务是否存在 /ai。' }
-
-            note(`${picked.deployed ? '复用已部署的' : '已部署新的'}网关：${envId}`)
-            return {
-              type: 'success',
-              key: keys[0],
-              accountId: envId,
-              metadata: { baseURL: base, envId, deployed: !picked.deployed },
+                return provision(tcb)
+              },
             }
           },
         },

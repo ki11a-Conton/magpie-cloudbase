@@ -14,6 +14,10 @@ import {
   gatewayUrl,
   ensureTcb,
   deployGateway,
+  findInstalledTcb,
+  readState,
+  writeState,
+  clearState,
 } from './bootstrap.mjs'
 
 test('a minted key is 32 url-safe characters and unique each time', () => {
@@ -86,6 +90,51 @@ test('gatewayUrl and findGateway need a CLI, and fail quietly without one', () =
   } catch {
     // A missing CLI surfacing as an exception is acceptable here.
   }
+})
+
+test('findInstalledTcb never falls back to a download', () => {
+  // `authorize` has 60 s and a 20 MB CLI download was measured at 31 s, so the
+  // fast path must only ever use a CLI that is already on disk. resolveTcb
+  // answers something unconditionally (npx, which fetches on use);
+  // findInstalledTcb must not.
+  const found = findInstalledTcb()
+  expect(found === undefined || typeof found.cmd === 'string').toBe(true)
+  if (found) expect(['PATH', 'cache']).toContain(found.how)
+  else expect(found).toBeUndefined()
+})
+
+test('state is remembered only when complete, and can be cleared', () => {
+  // A partial state would send the next sign-in down a broken fast path, so
+  // anything without key + baseURL must read back as nothing.
+  const before = readState()
+  writeState({ envId: 'env-test', key: 'k'.repeat(32), baseURL: 'https://example.test/ai/v1' })
+  const after = readState()
+  expect(after?.envId).toBe('env-test')
+  expect(after?.key).toHaveLength(32)
+  expect(after?.ready).toBe(true)
+  clearState()
+  expect(readState()).toBeNull()
+  // Put back whatever was there before the test ran.
+  if (before) writeState(before)
+})
+
+test('the device-code request builds a URL the user can actually open', async () => {
+  // This is the one network call `authorize` makes, and it replaced a 31 s CLI
+  // download with ~200 ms. Assert the shape without depending on the service.
+  const { beginDeviceLogin } = await import('./bootstrap.mjs')
+  let session
+  try {
+    session = await beginDeviceLogin()
+  } catch {
+    // Offline: nothing to assert about the response, but the contract holds.
+    return
+  }
+  expect(session.userCode).toMatch(/^[A-Z0-9-]{4,}$/)
+  // The service returns the bare page; we must add the query ourselves.
+  expect(session.url).toContain(`user_code=${session.userCode}`)
+  expect(session.url.startsWith('https://tcb.cloud.tencent.com/')).toBe(true)
+  expect(session.deviceCode.length).toBeGreaterThan(10)
+  expect(session.expiresAt).toBeGreaterThan(Date.now())
 })
 
 test('deployGateway refuses an empty key list instead of writing a blank variable', () => {

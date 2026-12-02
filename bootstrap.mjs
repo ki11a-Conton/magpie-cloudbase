@@ -143,14 +143,28 @@ export function isSignedIn(tcb) {
  * Sign in through the browser.
  *
  * Resolves with the authorization URL as soon as it is printed, so the caller
- * can show it, then with `{ done }` when the CLI finishes. The child keeps
+ * can show it, then with `{ ok }` when the CLI finishes. The child keeps
  * running in between — that is the whole point.
  *
- * @returns {{ url?: string, userCode?: string, finished: Promise<{ ok: boolean, output: string }> }}
+ * `noBrowser` sets `TCB_NO_BROWSER=1`: the CLI otherwise opens the page itself,
+ * and magpie opens it again from the returned `url`, so the user gets two tabs.
+ * Let the host own the browser.
+ *
+ * `signal` aborts the child, so cancelling in magpie stops the CLI's polling
+ * instead of leaving it running for ten minutes.
+ *
+ * The device flow prints `expires_in: 600` from the server, which is exactly
+ * magpie's sign-in budget, so the CLI gives up when the host does.
+ *
+ * @returns {{ urlSeen: Promise<object>, finished: Promise<{ ok: boolean, output: string }> }}
  */
-export function startLogin(tcb, { timeoutMs = 300_000 } = {}) {
+export function startLogin(tcb, { timeoutMs = 590_000, noBrowser = true, signal } = {}) {
   const line = [tcb.cmd, ...tcb.pre, 'login', '--flow', 'device'].map(quote).join(' ')
-  const child = spawn(line, { shell: true, windowsHide: true })
+  const child = spawn(line, {
+    shell: true,
+    windowsHide: true,
+    env: { ...process.env, ...(noBrowser ? { TCB_NO_BROWSER: '1' } : {}) },
+  })
 
   let text = ''
   let url
@@ -172,13 +186,18 @@ export function startLogin(tcb, { timeoutMs = 300_000 } = {}) {
   child.stdout?.on('data', scan)
   child.stderr?.on('data', scan)
 
+  const stop = () => {
+    try {
+      child.kill()
+    } catch {
+      /* already gone */
+    }
+  }
+  signal?.addEventListener('abort', stop, { once: true })
+
   const finished = new Promise((resolve) => {
     const timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {
-        /* already gone */
-      }
+      stop()
       resolve({ ok: false, output: text })
     }, timeoutMs)
     child.on('exit', () => {
@@ -232,9 +251,172 @@ export function gatewayUrl(tcb, envId) {
   return null
 }
 
+/** The gate the device-code request goes through; same one the CLI uses. */
+const DEVICE_CODE_URL = 'https://tcb-api.cloud.tencent.com/qcloud-tcb/v1/oauth/device/code'
+const DEVICE_POLL_URL = 'https://tcb-api.cloud.tencent.com/qcloud-tcb/v1/oauth/token'
+
+/**
+ * Start a device-code sign-in without the CLI.
+ *
+ * `tcb login` is the obvious way to do this, but it costs about 1 s of process
+ * startup before it even reaches the network, and on a machine that has no CLI
+ * yet it costs 20 MB of download — measured at 31 s, which is more than half of
+ * the 60 s the host gives `authorize()` to answer. The device-code endpoint the
+ * CLI itself calls answers in ~365 ms and hands back exactly what `authorize`
+ * has to return: the URL and the user code.
+ *
+ * That makes the first sign-in fast enough to not race the deadline, and the
+ * CLI (a 20 MB download) becomes something only the provisioning step needs.
+ *
+ * @returns {Promise<{ deviceCode, userCode, url, intervalMs, expiresAt }>}
+ */
+export async function beginDeviceLogin() {
+  const res = await fetch(DEVICE_CODE_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ client_id: 'cloudbase-toolbox' }),
+  })
+  const body = await res.json().catch(() => null)
+  const r = body?.result
+  if (!res.ok || !r?.device_code || !r?.user_code) {
+    throw new Error(`无法获取 CloudBase 授权码：HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`)
+  }
+  // The service hands back the bare page; the CLI appends the query itself.
+  const base = String(r.verification_uri || 'https://tcb.cloud.tencent.com/dev#/cli-auth')
+  const url = base.includes('user_code=')
+    ? base
+    : `${base}${base.includes('?') ? '&' : '?'}user_code=${encodeURIComponent(r.user_code)}&from=cli&flow=device&allowNoEnv=true`
+  return {
+    deviceCode: r.device_code,
+    userCode: r.user_code,
+    url,
+    intervalMs: Math.max(1, Number(r.interval) || 3) * 1000,
+    expiresAt: Date.now() + (Number(r.expires_in) || 600) * 1000,
+  }
+}
+
+/**
+ * Wait for the browser approval, polling the way the CLI does.
+ *
+ * Resolves `{ ok: true }` once approved. The token itself is not needed here:
+ * what makes the CLI usable is the credential file, so on success we run
+ * `tcb login` once to write it — the user is already authorized by then, so it
+ * returns without any further interaction.
+ *
+ * @param {{deviceCode: string, intervalMs: number, expiresAt: number}} session
+ */
+export function pollDeviceLogin(session, { signal } = {}) {
+  return new Promise((resolve) => {
+    let stopped = false
+    const stop = () => {
+      stopped = true
+    }
+    signal?.addEventListener('abort', stop, { once: true })
+
+    const tick = async () => {
+      if (stopped) return resolve({ ok: false, aborted: true })
+      if (Date.now() > session.expiresAt) return resolve({ ok: false, expired: true })
+      try {
+        const res = await fetch(DEVICE_POLL_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({
+            client_id: 'cloudbase-toolbox',
+            device_code: session.deviceCode,
+            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          }),
+        })
+        const body = await res.json().catch(() => null)
+        const state = body?.result?.error ?? body?.error
+        if (!state || state === 'authorization_pending') {
+          // keep going
+        } else if (state === 'slow_down') {
+          session.intervalMs += 2000
+        } else if (state === 'access_denied' || state === 'expired_token') {
+          return resolve({ ok: false, state })
+        } else if (body?.result?.access_token || body?.result?.tmpSecretId) {
+          return resolve({ ok: true, result: body.result })
+        }
+      } catch {
+        /* a network blip: retry on the next tick */
+      }
+      if (!stopped) setTimeout(tick, session.intervalMs)
+    }
+    setTimeout(tick, session.intervalMs)
+  })
+}
+
+/**
+ * Whether a real CloudBase CLI is already installed here — without downloading
+ * one.
+ *
+ * `resolveTcb` always answers something (falling back to npx, which would fetch
+ * the package on use), but the fast path in `authorize` must not trigger that:
+ * it has 60 s and a download eats most of it. Sign-in state is only meaningful
+ * when there is an actual local binary, so this returns undefined otherwise.
+ */
+export function findInstalledTcb() {
+  const bin = process.platform === 'win32' ? 'tcb.cmd' : 'tcb'
+  for (const dir of String(process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, bin)
+    if (fs.existsSync(candidate)) return { cmd: candidate, pre: [], how: 'PATH' }
+  }
+  const cached = path.join(pluginCacheDir(), 'node_modules', '.bin', bin)
+  if (fs.existsSync(cached)) return { cmd: cached, pre: [], how: 'cache' }
+  return undefined
+}
+
 /** A fresh key for this machine. Never shared, never committed. */
 export function mintKey() {
   return crypto.randomBytes(24).toString('base64url')
+}
+
+/** Where the finished state is remembered between sign-ins. */
+function statePath() {
+  return path.join(pluginCacheDir(), 'state.json')
+}
+
+/**
+ * What a previous sign-in already worked out.
+ *
+ * Every provisioning step costs a CLI round trip (about 1 s of process startup
+ * each, plus 2–3 s of work), and a deploy costs 141 s. Remembering the result
+ * turns the common case — signing in again on a machine that is already set up —
+ * from a minute into a cache hit.
+ */
+export function readState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(), 'utf8'))
+    return s && s.ready && s.key && s.baseURL ? s : null
+  } catch {
+    return null
+  }
+}
+
+export function writeState(state) {
+  try {
+    const p = statePath()
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, `${JSON.stringify({ ...state, ready: true, at: Date.now() }, null, 2)}\n`, 'utf8')
+    try {
+      fs.chmodSync(p, 0o600)
+    } catch {
+      /* Windows */
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function clearState() {
+  try {
+    fs.rmSync(statePath(), { force: true })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** `1,234,567` → `1.23M`, for a window's display string. */

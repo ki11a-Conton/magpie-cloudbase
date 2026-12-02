@@ -61,6 +61,29 @@ test('offers one-click browser sign-in and a manual fallback', () => {
   expect(typeof hooks.auth.loader).toBe('function')
 })
 
+test('authorize returns a sign-in description quickly, never does the slow work', async () => {
+  // The bug this pins, reported by a user: authorize() ran the whole bootstrap
+  // (browser wait + a 141 s deploy) and the host cut it off with
+  // "context deadline exceeded" while the browser was still open.
+  //
+  // magpie's own compatibility layer does `const r = await m.authorize(...)`
+  // and only afterwards awaits `r.callback()`. So authorize must describe, and
+  // callback must wait.
+  const oneClick = hooks.auth.methods.find((m) => m.type === 'oauth')
+
+  const started = Date.now()
+  const r = await oneClick.authorize()
+  const elapsed = Date.now() - started
+
+  // Already signed in on this machine, so there is nothing to wait for: this
+  // must be near-instant either way.
+  expect(elapsed).toBeLessThan(15_000)
+  expect(r.type).not.toBe('success') // not a credential yet — a description
+  expect(typeof r.callback).toBe('function') // the waiting goes here
+  expect(typeof r.url).toBe('string')
+  expect(typeof r.instructions).toBe('string')
+})
+
 test('the loader refuses a gateway URL that is still a placeholder', async () => {
   const fresh = await CloudbaseAuthPlugin({ client: {} })
   await expect(fresh.auth.loader(async () => ({ type: 'api', key: 'k' }))).rejects.toThrow('占位符')
