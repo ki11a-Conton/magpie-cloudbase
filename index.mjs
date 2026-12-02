@@ -20,6 +20,7 @@ import { createSanitizer, scrubBody } from './sanitize.mjs'
 import {
   findInstalledTcb,
   isSignedIn,
+  logout,
   startLogin,
   listEnvironments,
   findGateway,
@@ -150,18 +151,31 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
    *
    * Called from the oauth `callback`, never from `authorize` — the host cuts
    * `authorize` off early, while it is prepared to wait on a callback.
+   *
+   * @param {{cmd: string, pre: string[]}} tcb
+   * @param {{fresh?: boolean}} [opts] fresh skips the remembered state, so a
+   *   sign-in that is meant to re-authorise actually re-authorises.
    */
-  async function provision(tcb) {
+  async function provision(tcb, { fresh = false } = {}) {
     // A previous run already worked this out: reuse it. Re-signing in on a
     // machine that is set up should not cost a minute of CLI round trips.
-    const cached = readState()
+    const cached = fresh ? null : readState()
     if (cached && cached.key && cached.baseURL) {
       log('info', `复用上次的网关：${cached.envId}`)
       return {
         type: 'success',
         key: cached.key,
         accountId: cached.envId,
-        metadata: { baseURL: cached.baseURL, envId: cached.envId, deployed: false },
+        metadata: {
+          baseURL: cached.baseURL,
+          envId: cached.envId,
+          deployed: false,
+          // Say so. A sign-in that finishes in two seconds with no browser
+          // looks broken to whoever just clicked "sign in" — it is actually the
+          // machine already being set up, and the user should read that rather
+          // than wonder why nothing appeared.
+          note: `这台电脑已经配置过，直接复用了网关 ${cached.envId}，不需要再走一遍浏览器授权。若要换账号或换环境，删掉 magpie 配置目录下的 cloudbase-setup/state.json 再登录。`,
+        },
       }
     }
 
@@ -352,6 +366,66 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
                   }
                 }
                 return provision(tcb)
+              },
+            }
+          },
+        },
+
+        // ---- force a real sign-in -------------------------------------------
+        //
+        // 「用 CloudBase 账号登录」short-circuits when this machine is already
+        // set up: it finishes in about two seconds without a browser, which is
+        // right for everyday use but looks like nothing happened. This method
+        // always goes through the device flow, so the page really opens — and
+        // it is the way to switch account or environment without hunting for a
+        // state file.
+        {
+          type: 'oauth',
+          label: '重新登录（强制走浏览器授权，可换账号/环境）',
+          async authorize(inputs, { signal } = {}) {
+            const tcb = findInstalledTcb()
+            if (!tcb) {
+              return {
+                type: 'failed',
+                error: '没有找到 CloudBase CLI。请重新安装插件（magpie plugin remove cloudbase 后重新 add），它会随插件一起装上。',
+              }
+            }
+
+            log('info', '正在获取 CloudBase 授权链接…')
+            // This method exists to authorise again, so an existing sign-in
+            // must not short-circuit it. Signing out first is what makes the
+            // CLI print a link instead of saying it is already signed in — and
+            // doing it here saves the user being told to run `tcb logout`.
+            if (isSignedIn(tcb)) {
+              log('info', '先退出当前 CloudBase 登录，以便重新授权…')
+              logout(tcb)
+            }
+            const login = startLogin(tcb, { signal })
+            const seen = await login.urlSeen
+
+            if (!seen.url) {
+              return {
+                type: 'failed',
+                error: 'CloudBase CLI 没有给出授权链接。请检查网络后重试；若反复出现，在终端运行 tcb logout 后再试。',
+              }
+            }
+
+            return {
+              url: seen.url,
+              instructions: `在浏览器中确认用户码 ${seen.userCode ?? ''}，然后回到这里`,
+              method: 'auto',
+              opened: false,
+              callback: async () => {
+                const finished = await login.finished
+                if (!finished.ok) {
+                  return {
+                    type: 'failed',
+                    error: `授权未完成。若浏览器没自动打开，请访问 ${seen.url} 并输入用户码 ${seen.userCode ?? ''}`,
+                  }
+                }
+                // fresh: the user asked for a new authorisation, so do not
+                // answer from the cache this sign-in was meant to replace.
+                return provision(tcb, { fresh: true })
               },
             }
           },

@@ -49,6 +49,13 @@ test('offers one-click browser sign-in and a manual fallback', () => {
   expect(types).toContain('oauth')
   expect(types).toContain('api')
 
+  // Two oauth entries, because the default one short-circuits on a machine that
+  // is already set up. Without a forced variant, clicking "sign in" on such a
+  // machine finishes in seconds with no browser and looks like nothing happened.
+  const oauthMethods = hooks.auth.methods.filter((m) => m.type === 'oauth')
+  expect(oauthMethods.length).toBe(2)
+  for (const m of oauthMethods) expect(typeof m.authorize).toBe('function')
+
   const oneClick = hooks.auth.methods.find((m) => m.type === 'oauth')
   expect(typeof oneClick.authorize).toBe('function')
 

@@ -145,6 +145,20 @@ function tcbSync(tcb, args, { input, timeout = 300_000 } = {}) {
   return { out: `${res.stdout ?? ''}${res.stderr ?? ''}`, status: res.status }
 }
 
+/** Sign out, so the next `tcb login` really starts a new authorisation. */
+export function logout(tcb) {
+  const res = tcbSync(tcb, ['logout'], { timeout: 120_000 })
+  // Removing the file is the reliable part: the command's own reporting has
+  // changed between CLI versions, and a leftover file is what makes the next
+  // login short-circuit.
+  try {
+    fs.rmSync(AUTH_FILE, { force: true })
+  } catch {
+    /* nothing to remove */
+  }
+  return { ok: !fs.existsSync(AUTH_FILE), output: res.out }
+}
+
 /** tcb prints human lines before its JSON; keep the last balanced JSON value. */
 export function parseJson(output) {
   const start = String(output).search(/[[{]/)
