@@ -262,53 +262,61 @@ test('midnightMs falls back to a day ahead when the day is unknown', () => {
 
 
 
-test('a quota failure is explained, a normal reply is left alone', async () => {
-  // The claim guidance lives here now, at the moment it is needed, instead of
-  // behind a sign-in button that could only open a login page.
-  const logs = []
-  const hooksWithLog = await CloudbaseAuthPlugin({
-    client: { app: { log: ({ body }) => logs.push(String(body.message)) } },
-  })
-  const auth = await hooksWithLog.auth.loader(async () => ({
+test('a quota failure carries its explanation in the message itself', async () => {
+  // Reported: "nobody reads logs". The guidance used to be logged, where a user
+  // would never see it, so it is now written into the error message — the one
+  // thing magpie actually shows when a request fails.
+  const hooks2 = await CloudbaseAuthPlugin({ client: { app: { log: () => {} } } })
+  const auth = await hooks2.auth.loader(async () => ({
     type: 'api',
     key: 'k'.repeat(32),
     metadata: { baseURL: 'https://example.test/ai/v1' },
   }))
 
-  // A quota-shaped 429: the explanation must name the claim steps and a link.
-  const quotaBody = JSON.stringify({
-    error: { code: 'EXCEED_TOKEN_QUOTA_LIMIT', message: 'quota exhausted' },
-  })
-  const quotaRes = new Response(quotaBody, {
-    status: 429,
-    headers: { 'content-type': 'application/json' },
-  })
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async () => quotaRes
+
+  // A quota-shaped failure: the message must explain, and keep the original code.
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({ error: { code: 'EXCEED_TOKEN_QUOTA_LIMIT', message: 'quota exhausted' } }),
+      { status: 429, headers: { 'content-type': 'application/json' } }
+    )
+  let quotaMsg = ''
+  let quotaStatus = 0
   try {
-    const res = await auth.fetch('https://example.test/ai/chat/completions', { method: 'POST', body: '{}' })
-    // The caller still gets a readable body: the explanation is a side channel.
-    expect(await res.text()).toBe(quotaBody)
+    const res = await auth.fetch('https://example.test/ai/chat/completions', {
+      method: 'POST',
+      body: '{}',
+    })
+    quotaStatus = res.status
+    const body = JSON.parse(await res.text())
+    quotaMsg = String(body?.error?.message || '')
   } finally {
     globalThis.fetch = originalFetch
   }
 
-  const said = logs.join('\n')
-  expect(said).toContain('领取')
-  expect(said).toContain('mp.weixin.qq.com')
-  expect(said).toContain('tcb.cloud.tencent.com')
+  expect(quotaStatus).toBe(429) // the status the caller sees is unchanged
+  expect(quotaMsg).toContain('领取') // the actual instruction
+  expect(quotaMsg).toContain('mp.weixin.qq.com') // where to go
+  expect(quotaMsg).toContain('开发管理') // the menu path
+  expect(quotaMsg).toContain('EXCEED_TOKEN_QUOTA_LIMIT') // original code kept
+  expect(quotaMsg).toContain('原始错误') // nothing is hidden from the reader
 
-  // A plain failure must not be dressed up as a quota problem.
-  logs.length = 0
+  // A failure that is not about quota must pass through untouched.
   globalThis.fetch = async () =>
     new Response(JSON.stringify({ error: { code: 'UPSTREAM_TIMEOUT', message: 'slow' } }), {
       status: 504,
       headers: { 'content-type': 'application/json' },
     })
+  let plainMsg = ''
   try {
-    await auth.fetch('https://example.test/ai/chat/completions', { method: 'POST', body: '{}' })
+    const res = await auth.fetch('https://example.test/ai/chat/completions', {
+      method: 'POST',
+      body: '{}',
+    })
+    plainMsg = String(JSON.parse(await res.text())?.error?.message || '')
   } finally {
     globalThis.fetch = originalFetch
   }
-  expect(logs.join('\n')).not.toContain('领取')
+  expect(plainMsg).toBe('slow')
 })

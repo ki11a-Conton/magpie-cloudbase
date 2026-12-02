@@ -95,9 +95,6 @@ const CLAIM_STEPS = [
   '回到这里重试；仍不行就重启 magpie 后再试一次',
 ].join('\n  ')
 
-/** The explanation is worth printing once per run, not on every retry. */
-let quotaExplained = false
-
 /**
  * Turn a quota-shaped failure into something a user can act on.
  *
@@ -107,42 +104,57 @@ let quotaExplained = false
  * Rewriting the body here keeps that explanation on the machine the user is
  * looking at, and costs nothing when the response is fine.
  */
-async function explainIfQuota(res, log) {
+async function explainIfQuota(res) {
   const type = String(res.headers.get('content-type') || '')
-  if (!type.includes('json')) return
+  if (!type.includes('json')) return res
+
   let text
   try {
     // Clone: the caller still has to read the original body.
     text = await res.clone().text()
   } catch {
-    return
+    return res
   }
-  if (!text) return
+  if (!text) return res
 
   let body
   try {
     body = JSON.parse(text)
   } catch {
-    return
+    return res
   }
   const code = String(body?.error?.code || body?.code || '')
   const message = String(body?.error?.message || body?.message || '')
   const quotaish =
     /EXCEED_TOKEN_QUOTA_LIMIT|AI_MODEL_NOT_SUPPORTED|UPSTREAM_FORBIDDEN/i.test(code) ||
     /quota|not enabled|postpaid|额度|未开启/i.test(message)
-  if (!quotaish) return
+  if (!quotaish) return res
 
   const cached = readState()
   const where = consoleAIUrl(cached?.envId)
-  // Log once per session: the same text on every retry is noise.
-  if (quotaExplained) return
-  quotaExplained = true
-  log(
-    'warn',
-    `cloudbase: 上游表示这个模型在当前环境没有可用额度（${code || '无 code'}）。\n` +
-      `  如果你还没领取成长计划的 10 亿 tokens，按下面做一次即可：\n  ${CLAIM_STEPS}\n` +
-      `  已领取的话，到 ${where} 看「AI 模型」是否已开启、额度是否还有剩余。`
-  )
+
+  // Replace the message. Nobody reads logs: whatever magpie shows in the chat
+  // error is the only place a user will ever see this, and the upstream text is
+  // vendor English that never mentions the one thing that fixes it.
+  const explained =
+    `这个模型在当前环境没有可用额度。` +
+    `如果还没领取成长计划的 10 亿 tokens，按下面做一次：` +
+    `① 用微信小程序账号扫码登录 https://mp.weixin.qq.com/ ` +
+    `② 进入「开发管理」→「云开发」，找到开发计划 ` +
+    `③ 点「领取」，确认 10 亿 tokens 已到账 ` +
+    `④ 回到 magpie 重试。` +
+    `若已领取，到 ${where} 查看「AI 模型」是否已开启、额度是否还有剩余。` +
+    `（原始错误：${code || '无 code'} ${message.slice(0, 120)}）`
+
+  const patched = body?.error
+    ? { ...body, error: { ...body.error, message: explained } }
+    : { ...body, message: explained }
+
+  return new Response(JSON.stringify(patched), {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  })
 }
 
 /**
@@ -652,8 +664,8 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
             return fetch(url, { method, headers, body: outgoing ?? undefined, signal }).then(
               async (res) => {
                 if (res.ok) return res
-                await explainIfQuota(res, log)
-                return res
+                // Hand back a response whose message explains what to do.
+                return explainIfQuota(res)
               }
             )
           },
