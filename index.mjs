@@ -54,13 +54,20 @@ const DEBUG_TIMEOUT_MS = 8_000
 
 // Where the growth plan's 10 亿 tokens are claimed.
 //
-// The address in the WeChat dashboard carries a `token=` that is the *session*
-// of whoever is looking at it, so it cannot be shared: a link copied from one
-// account opens the page as that account, or bounces to login. The bare path
-// below is the same page without it — it resolves to a login screen for whoever
-// opens it and then shows their own 开发计划. That is the only form that works
-// for every user.
-const CLAIM_URL = 'https://mp.weixin.qq.com/wxamp/subApp/devplan/home'
+// The page itself is `mp.weixin.qq.com/wxamp/subApp/devplan/home`, but that path
+// is a SPA shell: without the `token=` of an already signed-in session it
+// returns a 2 KB「小程序」page with no plan on it, and the token is the *viewer's
+// own session*, so no single link can carry it. Verified both ways: the bare
+// path returns the empty shell, while the dashboard root is a working QR
+// login page.
+//
+// So this opens the login page, and the instructions say what to look for
+// afterwards. A link that looked like it went straight to the claim would be
+// worse than this: it silently shows everyone the wrong page.
+const CLAIM_URL = 'https://mp.weixin.qq.com/'
+
+/** The claim page's real path, for the instructions — it needs their session. */
+const CLAIM_PATH_HINT = '开发 → 开发管理 → 云开发／开发计划'
 
 /**
  * The console page that shows whether the AI service is actually on for an
@@ -321,40 +328,43 @@ export const CloudbaseAuthPlugin = async ({ client } = {}, options = {}) => {
         //
         // The growth plan's 10 亿 tokens are not granted by having an
         // environment — they are claimed once, in the WeChat dashboard. Someone
-        // who skips that gets a working gateway and quota errors on every
-        // call, so the claim is offered as a sign-in method of its own, ahead of
-        // the one that actually signs in.
+        // who skips that gets a working gateway and quota errors on every call,
+        // so the claim is offered ahead of the method that actually signs in.
         //
-        // It cannot complete a sign-in: claiming hands back no credential. If
-        // the machine is already authorised it goes straight on to configuring
-        // the gateway, which makes this the one-step path for anyone returning.
+        // This one deliberately does NOTHING but open a page:
+        //
+        //   - claiming hands back no credential, so there is nothing here that
+        //     could legitimately sign anyone in;
+        //   - it used to call `provision()` when the machine already had a CLI
+        //     sign-in, which meant clicking "claim quota" quietly configured the
+        //     provider and stored a key. Reported as "I had not signed in and it
+        //     already had a session" — correct, and a bug: a button that says it
+        //     opens a page must not change configuration.
+        //
+        // So its callback always answers `failed`, with instructions rather
+        // than an error, and touches nothing on disk.
         {
           type: 'oauth',
-          label: '首次使用：先领取 10 亿 tokens（微信公众平台）',
+          label: '首次使用：先领取 10 亿 tokens（打开微信公众平台）',
           async authorize() {
             const cached = readState()
             const consoleUrl = consoleAIUrl(cached?.envId)
             return {
               url: CLAIM_URL,
               instructions:
-                `在打开的页面点「领取」（需要微信小程序账号，且该账号已开通云开发）。` +
-                `领取后可在 ${consoleUrl} 确认 AI 服务是否已开启。` +
-                `完成后再选「用 CloudBase 账号登录」，由这里部署网关并取密钥。`,
+                `扫码登录你自己的小程序账号，然后进入「${CLAIM_PATH_HINT}」领取 10 亿 tokens。` +
+                `（领取页需要你的登录会话，所以这里只打开登录页，无法直达。）` +
+                `领取后可在 ${consoleUrl} 确认 AI 服务已开启。` +
+                `这一步不会改动任何配置；领取完成请返回并选择「用 CloudBase 账号登录」。`,
               method: 'auto',
               opened: false,
-              callback: async () => {
-                // Claiming itself yields nothing to keep, so reuse an existing
-                // sign-in if there is one; otherwise say exactly what to do next
-                // rather than pretending this authorised anything.
-                const tcb = findInstalledTcb()
-                if (tcb && isSignedIn(tcb)) return provision(tcb)
-                return {
-                  type: 'failed',
-                  error:
-                    '领取页面已打开，但领取本身不产生凭据。请在领取完成后，重新点击登录并选择「用 CloudBase 账号登录」，' +
-                    `由它部署网关并取密钥。领取页：${CLAIM_URL}`,
-                }
-              },
+              callback: async () => ({
+                // Not a failure to report as breakage: nothing was attempted.
+                type: 'failed',
+                error:
+                  '领取页已在浏览器打开。这一步只打开页面，不会登录、也不会改动网关配置。' +
+                  `领取完成后，请重新点击登录并选择「用 CloudBase 账号登录」，由它部署网关并取密钥。`,
+              }),
             }
           },
         },

@@ -60,7 +60,6 @@ test('offers one-click browser sign-in and a manual fallback', () => {
   // The claim one comes first: a user who skips it gets quota errors on every
   // call, and nothing else in the flow would tell them why.
   expect(oauthMethods[0].label).toContain('领取')
-
   const oneClick = hooks.auth.methods.find((m) => m.type === 'oauth')
   expect(typeof oneClick.authorize).toBe('function')
 
@@ -257,4 +256,26 @@ test('midnightMs falls back to a day ahead when the day is unknown', () => {
   const fallback = _internal.midnightMs(undefined)
   expect(fallback).toBeGreaterThan(Date.now())
   expect(_internal.midnightMs('2026-12-01')).toBe(Date.parse('2026-12-01T16:00:00.000Z'))
+})
+
+
+test('the claim method opens a page and never signs anyone in', async () => {
+  // Reported from use: "I hadn't signed in and it already had a session."
+  // Correct — this method used to call provision() whenever the machine had a
+  // CLI sign-in, so clicking "claim quota" quietly configured the provider and
+  // stored a key. A button that says it opens a page must not change anything.
+  const claim = hooks.auth.methods.find((m) => m.label.includes('领取'))
+  const r = await claim.authorize()
+
+  // Their own session token cannot be baked into a link, so a bare claim path
+  // would show everyone the wrong page. The dashboard root is what works.
+  expect(r.url).toBe('https://mp.weixin.qq.com/')
+  expect(r.url).not.toContain('token=')
+
+  const done = await r.callback()
+  expect(done.type).not.toBe('success')
+  expect(done.key).toBeUndefined()
+  // It still has to say where to go next, or the user is stranded.
+  expect(typeof done.error).toBe('string')
+  expect(done.error).toContain('用 CloudBase 账号登录')
 })
