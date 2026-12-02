@@ -2,9 +2,11 @@
   "version": 1,
   "plugins": [
     {
-      "package": "@ki11a-conton/opencode-cloudbase-auth",
+      "package": "@ki11a-conton/magpie-cloudbase",
       "name": "cloudbase",
-      "providers": ["cloudbase"],
+      "providers": [
+        "cloudbase"
+      ],
       "icon": "icon.svg",
       "summary": {
         "en": "CloudBase gateway: an OpenAI-compatible endpoint you host yourself on WeChat CloudBase, with local prompt sanitizing",

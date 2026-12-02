@@ -1,4 +1,4 @@
-# @ki11a-conton/opencode-cloudbase-auth
+# @ki11a-conton/magpie-cloudbase
 
 A magpie provider plugin for a **CloudBase gateway you host yourself** — an
 OpenAI-compatible endpoint on WeChat CloudBase (微信云开发).
@@ -26,8 +26,14 @@ this plugin.
 to your own environment, and takes the key itself — you never copy a key by hand.
 
 ```sh
-magpie plugin add github:ki11a-Conton/magpie-cloudbase
+magpie plugin add @ki11a-conton/magpie-cloudbase
 magpie plugin login cloudbase      # pick 「用 CloudBase 账号登录」
+```
+
+From a checkout instead — same thing, no registry involved:
+
+```sh
+magpie plugin add github:ki11a-Conton/magpie-cloudbase
 ```
 
 What happens on that sign-in:

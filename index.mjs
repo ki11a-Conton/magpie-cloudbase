@@ -16,6 +16,7 @@
 //
 // magpie calls every exported function as a plugin, so helpers live on
 // `_internal` and never at the top level.
+import { readFileSync } from 'node:fs'
 import { createSanitizer, scrubBody } from './sanitize.mjs'
 import {
   findInstalledTcb,
@@ -34,7 +35,10 @@ import {
 
 const PROVIDER = 'cloudbase'
 const NPM = '@ai-sdk/openai-compatible'
-const CLIENT = '@ki11a-conton/opencode-cloudbase-auth/0.1.0'
+// Read, not written out: a hardcoded user agent said 0.1.0 for four releases.
+// This file sits beside package.json in the published package as well.
+const PKG = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+const CLIENT = `${PKG.name}/${PKG.version}`
 // The gateway base, WITH `/v1`.
 //
 // magpie appends only the API path (`/chat/completions`, `/models`) to this
